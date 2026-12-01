@@ -472,6 +472,23 @@
     dis: (q.get("dis") || "").split(",").filter(Boolean)
   } : null;
   const LIM = {micro: +q.get("lmi") || 20, mini: +q.get("lmn") || 5};
+  // 2026-12-02：①③は値動きに合わせて基準の0.5〜2倍で発注する。ボットから今の倍率（vf=①,③）を受け取り、
+  // 「実際に発注される枚数」で表示・入力する。送る時は基準の枚数に直す（ボットの設定は基準のまま）
+  const VOLK = ["B", "SW"], VF = {};
+  (q.get("vf") || "").split(",").forEach((v, i) => { if (i < VOLK.length && +v > 0) VF[VOLK[i]] = +v; });
+  const isVol = k => k in VF;
+  const microK = k => k === "B" || k === "SW";                      // ①③はいつもマイクロ
+  const pyRound = x => { const r = Math.round(x); return (Math.abs(x - Math.trunc(x)) === 0.5 && r % 2 !== 0) ? r - 1 : r; };  // ボット（Python）と同じ丸め
+  const actOf = (k, b) => b <= 0 ? 0 : Math.min(Math.max(1, pyRound(b * VF[k])), LIM.micro);
+  function baseOf(k, a){
+    if (a <= 0) return 0;
+    let best = 1, sc = Infinity;
+    for (let b = 1; b <= LIM.micro; b++) {
+      const s = Math.abs(actOf(k, b) - a) * 1000 + Math.abs(b - a / VF[k]);
+      if (s < sc) { sc = s; best = b; }
+    }
+    return best;
+  }
   const CNAME = {mini: "ミニ", micro: "マイクロ"};
   let sContract = cur ? cur.contract : "mini";
   if (!hasS) { $("snone").style.display = ""; $("sbody").style.display = "none"; }
@@ -484,13 +501,22 @@
     }
     KEYS.forEach(k => {
       const d = document.createElement("div"); d.className = "srow";
-      d.innerHTML = '<div class="nm">' + SNAMES[k] + '<span class="was" id="w_' + k + '"></span></div>'
+      d.innerHTML = '<div class="nm">' + SNAMES[k]
+        + (isVol(k) ? '<small>実際の枚数（マイクロ）・今は基準×' + VF[k].toFixed(2) + '</small><small id="n_' + k + '"></small>'
+                    : microK(k) ? '<small>マイクロ・基準の枚数（値動きで0.5〜2倍）</small>' : '')
+        + '<span class="was" id="w_' + k + '"></span></div>'
         + '<div class="row"><button class="step" data-t="lot_' + k + '" data-d="-1">−</button>'
         + '<input type="number" id="lot_' + k + '" min="0" inputmode="numeric">'
         + '<button class="step" data-t="lot_' + k + '" data-d="1">＋</button></div>';
       $("lotrows").appendChild(d);
-      $("lot_" + k).value = cur.lots[k];
+      $("lot_" + k).value = isVol(k) ? actOf(k, cur.lots[k]) : cur.lots[k];
     });
+    if (Object.keys(VF).length) {
+      const n = document.createElement("div"); n.className = "note";
+      n.textContent = "①③は「今の値動きなら実際に発注される枚数」です（③は新規の時点の値動きで決まるので目安）。"
+        + "設定には基準の枚数として保存するので、値動きが変わると次の日以降の実際の枚数も変わります。";
+      $("lotrows").appendChild(n);
+    }
     $("dl").value = cur.dl; $("mx").value = cur.mx; $("mm").value = cur.mm; $("ps").checked = cur.ps;
     if (cur.dis.length) {
       $("disrow").style.display = "";
@@ -513,8 +539,15 @@
     if (sContract !== cur.contract) { o.contract = sContract; D.push(["銘柄", CNAME[cur.contract], CNAME[sContract]]); }
     const lots = {};
     KEYS.forEach(k => {
-      const v = +$("lot_" + k).value;
-      if (!(Number.isInteger(v) && v >= 0 && v <= lim)) e.push(SNAMES[k] + "は0〜" + lim + "枚");
+      const v = +$("lot_" + k).value, lk = microK(k) ? LIM.micro : lim;   // ①③はマイクロの上限（2026-12-02 修正）
+      if (!(Number.isInteger(v) && v >= 0 && v <= lk)) e.push(SNAMES[k] + "は0〜" + lk + "枚");
+      else if (isVol(k)) {
+        const a0 = actOf(k, cur.lots[k]);
+        if (v !== a0) {
+          const b = baseOf(k, v), a1 = actOf(k, b);
+          if (b !== cur.lots[k]) { lots[k] = b; D.push([SNAMES[k], "実際 " + a0 + "枚", "実際 " + a1 + "枚（基準 " + cur.lots[k] + "→" + b + "枚）"]); }
+        }
+      }
       else if (v !== cur.lots[k]) { lots[k] = v; D.push([SNAMES[k], cur.lots[k] + "枚", v + "枚"]); }
     });
     if (Object.keys(lots).length) o.lots = lots;
@@ -534,7 +567,7 @@
   function renderS(){
     if (!cur) return;
     document.querySelectorAll("#contract button").forEach(x => x.classList.toggle("on", x.dataset.v === sContract));
-    $("slotmax").textContent = "上限 " + LIM[sContract] + "枚（" + CNAME[sContract] + "）";
+    $("slotmax").textContent = "上限 " + CNAME[sContract] + LIM[sContract] + "・①③マイクロ" + LIM.micro;
     $("cnote").innerHTML = sContract !== cur.contract
       ? '<span class="stale">注意：1枚の大きさが' + (sContract === "mini" ? "10倍に増えます" : "10分の1に減ります")
         + "（ミニ1枚＝マイクロ10枚）。枚数も見直してください。今の建玉は元の銘柄のまま管理されます。</span>"
@@ -542,7 +575,12 @@
     const [o, e, D] = readS();
     KEYS.forEach(k => {
       const ch = o.lots && k in o.lots;
-      $("lot_" + k).classList.toggle("chg", !!ch); $("w_" + k).textContent = ch ? "　今 " + cur.lots[k] + "枚" : "";
+      $("lot_" + k).classList.toggle("chg", !!ch);
+      if (isVol(k)) {
+        const v = +$("lot_" + k).value, b = ch ? o.lots[k] : cur.lots[k], a = actOf(k, b);
+        $("w_" + k).textContent = ch ? "　今 実際 " + actOf(k, cur.lots[k]) + "枚" : "";
+        $("n_" + k).textContent = "（基準 " + b + "枚" + (b > 0 && a !== v && Number.isInteger(v) ? "。" + v + "枚にはできないため実際は " + a + "枚" : "") + "）";
+      } else $("w_" + k).textContent = ch ? "　今 " + cur.lots[k] + "枚" : "";
     });
     [["dl", "daily_loss_limit", v => yen(v) + "円"], ["mx", "max_exposure_mini", v => v], ["mm", "manual_max_mini", v => v]].forEach(([id, key, f]) => {
       const ch = key in o; $(id).classList.toggle("chg", ch); $("w_" + id).textContent = ch ? "　今 " + f(cur[id]) : "";
