@@ -606,9 +606,11 @@
   // ---------------- 注文中タブ（2026-11-09 追加）：手動の建玉・約定待ちの指値 ----------------
   let items = [];
   try { items = JSON.parse(q.get("mo") || "[]"); } catch(e) { items = []; }
+  // 2026-12-02：ボットの管理外の建玉（ex=）も並べ、選ぶと「取込」（⑦手動として管理）できる
+  try { items = items.concat(JSON.parse(q.get("ex") || "[]")); } catch(e) {}
   const hasM = q.has("mo");
   let mi = Math.max(0, items.findIndex(it => it.s === q.get("sel")));   // 「✏️ 修正」ボタンから開いた時はその注文を選ぶ
-  const SLOTNAME = s => "⑦手動" + s.slice(1);
+  const SLOTNAME = s => s[0] === "X" ? "管理外" : "⑦手動" + s.slice(1);
   function showPriceM(){
     $("mpx").textContent = px ? yen(px) : "—";
     $("mmeta").innerHTML = (src === "last" ? '<span class="stale">取引時間外：最後の値段</span>' : "現在値")
@@ -616,9 +618,11 @@
       + (liveOk === true ? '　<span style="color:#2a9d4a">● 自動更新中</span>' : liveOk === false ? '　<span class="stale">自動更新が止まっています</span>' : "")
       + (hasM ? "" : '　<span class="stale">ボットの更新が必要です</span>');
     const it = items[mi];
-    if (it && it.k === "p") {
+    if (it && (it.k === "p" || it.k === "x")) {
       const un = px ? (px - it.e) * it.sd * it.mu * it.n : null;
-      $("msub").innerHTML = "建値 " + yen(it.e) + (un !== null ? "　含み " + (un >= 0 ? "+" : "−") + yen(Math.abs(un)) + "円（目安）" : "");
+      $("msub").innerHTML = "建値" + (it.k === "x" ? "（平均）" : "") + " " + yen(it.e) + (un !== null ? "　含み " + (un >= 0 ? "+" : "−") + yen(Math.abs(un)) + "円（目安）" : "")
+        + (it.k === "x" ? "<br>ボットが管理していない建玉です。損切りを決めて送ると、⑦手動として取り込み、保険の逆指値を置いて管理します（新しい建玉は作りません）。"
+          + (it.h ? '<br><span class="stale">うち ' + it.h + "枚には証券会社で返済の注文（逆指値など）が出ています。先にその注文を取り消してから送ってください。</span>" : "") : "");
     }
     const c = $("nowchip"); if (c) c.textContent = "今の値段 " + (px ? yen(px) : "—");
   }
@@ -629,7 +633,7 @@
     if (items.length < 2) return;
     items.forEach((it, i) => {
       const b = document.createElement("button");
-      b.textContent = SLOTNAME(it.s) + " " + (it.sd > 0 ? "買" : "売") + it.n + (it.k === "p" ? "（建玉）" : "（指値）");
+      b.textContent = SLOTNAME(it.s) + " " + (it.sd > 0 ? "買" : "売") + it.n + (it.k === "p" ? "（建玉）" : it.k === "x" ? "（取込）" : "（指値）");
       b.className = i === mi ? "on" : "";
       b.onclick = () => { mi = i; haptic(); loadItem(); };
       $("mpick").appendChild(b);
@@ -640,9 +644,9 @@
     pickRender();
     const it = items[mi]; if (!it) return;
     $("mbody").style.display = "";
-    const isP = it.k === "p", sideTxt = it.sd > 0 ? "買い" : "売り";
-    $("mhead").innerHTML = SLOTNAME(it.s) + "　" + sideTxt + " " + it.n + "枚"
-      + '<span class="badge" style="background:' + (it.sd > 0 ? "var(--buy)" : "var(--sell)") + '">' + (isP ? "建玉" : "約定待ちの指値") + "</span>";
+    const isX = it.k === "x", isP = it.k === "p" || isX, sideTxt = it.sd > 0 ? "買い" : "売り";
+    $("mhead").innerHTML = (isX ? "ボットの管理外の建玉" : SLOTNAME(it.s)) + "　" + sideTxt + " " + it.n + "枚"
+      + '<span class="badge" style="background:' + (it.sd > 0 ? "var(--buy)" : "var(--sell)") + '">' + (isX ? "取り込み" : isP ? "建玉" : "約定待ちの指値") + "</span>";
     if (isP) {
       showPriceM();
     } else {
@@ -674,6 +678,7 @@
       [-50, -20, 20, 50].forEach(d => chip("mlimitchips", (d > 0 ? "+" : "") + d, () => $("mlimit").value = (+$("mlimit").value || it.e) + d));
     }
     $("mdanger").textContent = isP ? "この建玉を決済する（成行）" : "この指値を取り消す";
+    $("mdanger").style.display = isX ? "none" : "";
     showPriceM();
     renderM();
   }
@@ -686,6 +691,7 @@
   function readM(){
     const it = items[mi], e = [], D = [];
     if (!it) return [null, ["注文がありません"], D];
+    if (it.k === "x") return readX(it);
     const isP = it.k === "p", o = {type: "manual", v: 1, slot: it.s};
     const fmt = v => v >= 5000 ? yen(v) : yen(v) + "円幅";
     if (!isP) {
@@ -712,10 +718,31 @@
     return [o, e, D];
   }
 
+  // 取り込み（2026-12-02）：損切りは価格で必須、追従・利確は任意。返済の注文が出ていない分を全部取り込む
+  function readX(it){
+    const e = [], D = [], lots = it.n - (it.h || 0);
+    const o = {type: "import", v: 1, side: it.sd, lots, entry: it.e};
+    if (lots < 1) e.push("返済の注文が出ていない建玉がありません（先に証券会社の返済注文を取り消してください）");
+    D.push(["取り込む建玉", "", (it.sd > 0 ? "買" : "売") + lots + "枚・建値 " + yen(it.e)]);
+    const sp = Math.round(+$("mstop").value);
+    if (!(sp >= 5000)) e.push("損切りの価格を入れてください");
+    else if (px && (sp - px) * it.sd >= 0) e.push("損切り " + yen(sp) + " が今の値段 " + yen(px) + " を越えています");
+    else { o.stop = sp; D.push(["損切り（保険の逆指値）", "", yen(sp)]); }
+    const on = $("mtrailOn").checked, tr = on ? Math.round(+$("mtrail").value) : 0, st = on ? Math.round(+$("mstepw").value) : 0;
+    if (on && !(tr >= 5 && tr < 5000)) e.push("追従の幅は5〜4,999円");
+    else if (on && !(st >= 5 && st < 5000)) e.push("刻みは5〜4,999円");
+    else if (on) { o.trail = tr; o.step = st; D.push(["追従", "", yen(tr) + "円幅・" + yen(st) + "円刻み"]); }
+    const tp = Math.round(+$("mtp").value) || 0;
+    if (tp && tp < 5000) e.push("利確は価格で入れてください（0でなし）");
+    else if (tp && px && (tp - px) * it.sd <= 0) e.push("利確 " + yen(tp) + " が今の値段の" + (it.sd > 0 ? "下" : "上") + "です");
+    else if (tp) { o.tp = tp; D.push(["利確", "", yen(tp)]); }
+    return [o, e, D];
+  }
+
   function renderM(){
     const it = items[mi]; if (!it) return;
     const [o, e, D] = readM();
-    const isP = it.k === "p";
+    const isX = it.k === "x", isP = it.k === "p" || isX;
     const mark = (id, key) => { $(id).classList.toggle("chg", !!o && key in o); };
     mark("mlimit", "limit"); mark("mstop", "stop"); mark("mtrail", "trail"); mark("mstepw", "step"); mark("mtp", "tp");
     let extra = "";
@@ -727,7 +754,9 @@
       const w = sp >= 5000 ? Math.abs((+$("mlimit").value || it.e) - sp) : sp;
       extra = "<div style='color:var(--sub);font-size:12px;margin-top:4px'>約定後に損切りに当たった時の損失（目安）：−" + yen(w * it.mu * it.n) + "円</div>";
     }
-    $("mdiff").innerHTML = (D.length
+    $("mdiff").innerHTML = isX
+      ? "<div style='color:var(--sub);font-size:12px'>⑦手動として取り込む内容</div>" + D.map(([a, b, c]) => "<div>" + a + "：<b>" + c + "</b></div>").join("") + extra
+      : (D.length
       ? "<div style='color:var(--sub);font-size:12px'>変更する項目</div>" + D.map(([a, b, c]) => "<div>" + a + "：" + b + " → <b>" + c + "</b></div>").join("")
       : "<div style='color:var(--sub)'>変更なし</div>") + extra;
     // 追従が損切りより狭いと、追従の式（建値＋刻み単位の含み益−追従の幅）で損切りが詰められる
@@ -738,9 +767,10 @@
     $("mwarn").style.display = narrowed ? "" : "none";
     $("merr").textContent = e.join("　");
     if (tab === "m" && tg && tg.MainButton) {
-      tg.MainButton.setText(D.length ? "変更を送る（" + D.length + "項目）" : "変更なし");
+      tg.MainButton.setText(isX ? "取り込む（⑦手動として管理）" : D.length ? "変更を送る（" + D.length + "項目）" : "変更なし");
       if (e.length || !D.length) tg.MainButton.disable(); else tg.MainButton.enable();
     }
+    if (isX) $("fallback").textContent = "取り込む";
   }
 
   function sendM(o){
